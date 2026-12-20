@@ -1,6 +1,6 @@
 # Basira (بصيرة): turn any CSV or Excel file into a dashboard
 
-**Live site: https://mohamed-eladawi.github.io/basira/**
+**Live site: https://mohamed-eladawi.github.io/Basira/**
 
 Upload a spreadsheet and get charts, statistical tests, predictions and the main findings written in plain language, in seconds. It is free, needs no sign-up, works in English and Arabic, and runs entirely in your browser, so your file is never uploaded anywhere.
 
