@@ -1,10 +1,12 @@
-# CSV Insight: turn any CSV or Excel file into a dashboard
+# Basira (بصيرة): turn any CSV or Excel file into a dashboard
 
-**Live site: https://mohamed-eladawi.github.io/liver-disease-analysis-R/**
+**Live site: https://mohamed-eladawi.github.io/basira/**
 
 Upload a spreadsheet and get charts, statistical tests, predictions and the main findings written in plain language, in seconds. It is free, needs no sign-up, works in English and Arabic, and runs entirely in your browser, so your file is never uploaded anywhere.
 
-![CSV Insight dashboard](screenshot.png)
+*Basira* (بصيرة) is Arabic for insight.
+
+![Basira dashboard](screenshot.png)
 
 ## What it does
 
@@ -22,7 +24,7 @@ Upload a spreadsheet and get charts, statistical tests, predictions and the main
 
 ## How to use
 
-1. Open the [live site](https://mohamed-eladawi.github.io/liver-disease-analysis-R/).
+1. Open the [live site](https://mohamed-eladawi.github.io/basira/).
 2. Click **Upload CSV or Excel**, drag a file onto the page, or try one of the sample files.
 3. Explore the dashboard. Use **Compare groups by** and the filters at the top to focus the analysis.
 
@@ -49,7 +51,7 @@ The site opens on a full analysis of the Indian Liver Patient Dataset (583 patie
 
 | File | Contents |
 | --- | --- |
-| `index.html` | The CSV Insight website (a single self-contained file) |
+| `index.html` | The Basira website (a single self-contained file) |
 | `DSAI307_Liver_Analysis.Rmd` | R Markdown source of the liver analysis |
 | `DSAI307_Liver_Analysis.html` | Knitted notebook with code, results and figures |
 | `DSAI307_Report (1).pdf` | Written report |
