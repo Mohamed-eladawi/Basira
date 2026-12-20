@@ -1,0 +1,775 @@
+---
+title: "DSAI 307 Final Project: Analyzing the Indian Liver Patient Dataset"
+author:
+  - "Sherif Awny (202101356)"
+  - "Mohamed Mostafa Eladawi (202201169)"
+  - "Yasser Mohamed (202201077)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7.5, fig.height = 4.6, dpi = 110, fig.align = "center")
+```
+
+# 0. Setup and helper functions
+
+**Purpose.** Load packages, fix the random seed (so the simulation in Part 4 is reproducible), and define the small helper functions reused throughout the notebook. Required packages: `ggplot2`, `dplyr`, `tidyr`, `scales`, `patchwork`, `corrplot`, `cluster` (install any missing one with `install.packages()`). The data file `indian_liver_patient.csv` must sit in the same folder as this notebook.
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(ggplot2); library(dplyr); library(tidyr)
+  library(scales);  library(patchwork); library(corrplot); library(cluster)
+})
+set.seed(307)
+dir.create("figures", showWarnings = FALSE)   # every figure is also saved here (used by the PDF report and slides)
+
+# Consistent look for the whole project: crimson = liver disease, steel blue = no disease
+status_cols <- c("Liver Disease" = "#B23A48", "No Disease" = "#3A7CA5")
+theme_liver <- function(base = 11) {
+  theme_minimal(base_size = base) +
+    theme(plot.title = element_text(face = "bold"),
+          panel.grid.minor = element_blank(), legend.position = "bottom")
+}
+```
+
+```{r helpers}
+# ---- Helper functions -------------------------------------------------------
+# f(): number formatting for inline text.  Input: number, digits. Output: string.
+f <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = ",")
+
+# pc(): whole-number percentage for text/labels (scales::percent needs accuracy = 1, not 0).
+pc <- function(x, d = 0) percent(x, accuracy = 10^(-d))
+
+# pfmt(): formats a p-value for text ("< 0.001" or "= 0.034").
+pfmt <- function(p) ifelse(p < 0.001, "< 0.001", paste0("= ", formatC(p, format = "f", digits = 3)))
+
+# show_fig(): prints a plot AND saves it to figures/<name>.png.
+#   Inputs: a ggplot/patchwork object, file stem, width/height in inches. Output: none (side effects).
+show_fig <- function(p, name, w = 7.5, h = 4.6) {
+  ggsave(file.path("figures", paste0(name, ".png")), p, width = w, height = h, dpi = 200, bg = "white")
+  print(p)
+}
+
+# group_summary(): n, mean, sd, median, IQR and 95% t-interval of one variable by Status.
+#   Inputs: data frame, column name (string). Output: one-row-per-group tibble.
+group_summary <- function(data, var) {
+  data %>% group_by(Status) %>%
+    summarise(n = n(), avg = mean(.data[[var]]), sd = sd(.data[[var]]),
+              median = median(.data[[var]]), q1 = quantile(.data[[var]], .25),
+              q3 = quantile(.data[[var]], .75),
+              ci_low = avg - qt(.975, n - 1) * sd / sqrt(n),
+              ci_high = avg + qt(.975, n - 1) * sd / sqrt(n), .groups = "drop")
+}
+
+# plot_group(): box plot + jittered points + white diamond at the group mean.
+#   Inputs: data, column name, y-axis label, log_scale flag. Output: ggplot.
+plot_group <- function(data, var, ylab, log_scale = FALSE) {
+  s <- group_summary(data, var)
+  p <- ggplot(data, aes(Status, .data[[var]], fill = Status)) +
+    geom_boxplot(width = .55, alpha = .55, outlier.shape = NA) +
+    geom_jitter(aes(colour = Status), width = .15, alpha = .25, size = 1) +
+    geom_point(data = s, aes(Status, avg), shape = 23, size = 4, fill = "white", inherit.aes = FALSE) +
+    geom_text(data = s, aes(Status, avg, label = paste0("mean = ", round(avg, 2))),
+              nudge_x = .4, size = 3.4, inherit.aes = FALSE) +
+    scale_fill_manual(values = status_cols) + scale_colour_manual(values = status_cols) +
+    scale_x_discrete(expand = expansion(add = c(.6, .95))) +   # room for the mean label
+    labs(x = NULL, y = ylab) + theme_liver() + theme(legend.position = "none")
+  if (log_scale) p <- p + scale_y_log10()
+  p
+}
+
+# auc_rank(): rank-based AUC = P(marker higher in a diseased than in a non-diseased patient).
+#   Inputs: numeric marker x, 0/1 outcome y (1 = disease). Output: number in [0, 1].
+auc_rank <- function(x, y) {
+  r <- rank(x); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+# cohens_d(): standardized mean difference with pooled SD. Inputs: two numeric vectors.
+cohens_d <- function(a, b) {
+  sp <- sqrt(((length(a) - 1) * var(a) + (length(b) - 1) * var(b)) / (length(a) + length(b) - 2))
+  (mean(a) - mean(b)) / sp
+}
+
+# rate_ci(): disease rate with Wilson 95% CI for each level of a grouping variable.
+#   Inputs: data, grouping column name. Output: tibble (level, n, cases, rate, lo, hi).
+rate_ci <- function(data, grp) {
+  data %>% group_by(level = .data[[grp]]) %>%
+    summarise(n = n(), cases = sum(Disease), .groups = "drop") %>%
+    rowwise() %>%
+    mutate(rate = cases / n,
+           lo = prop.test(cases, n)$conf.int[1], hi = prop.test(cases, n)$conf.int[2]) %>% ungroup()
+}
+```
+
+# 1. Data loading, cleaning and preprocessing
+
+**Why.** The raw file has cryptic column names, a numeric outcome code (`Dataset`: 1 = liver disease, **2 = no disease**), 4 missing values and exact duplicate rows. Each is handled explicitly so later results are trustworthy. (The file does not state units; we assume the conventional clinical ones: bilirubin in mg/dL, enzymes in U/L, protein and albumin in g/dL.)
+
+```{r load}
+raw <- read.csv("indian_liver_patient.csv", stringsAsFactors = FALSE)
+cat("Raw dimensions:", dim(raw), "\n")
+cat("Exact duplicate rows:", sum(duplicated(raw)), "\n")
+print(colSums(is.na(raw)))
+```
+
+**Step 1: shorter names.** The original spelling errors (`Protiens`, `Phosphotase`, `Alamine`) are kept in the raw file; we rename to short, readable codes.
+**Step 2: remove exact duplicates.** Rows identical on all 11 fields are almost certainly entry duplicates and would double-count patients.
+
+```{r clean-1}
+liver <- raw %>%
+  rename(TB = Total_Bilirubin, DB = Direct_Bilirubin, ALP = Alkaline_Phosphotase,
+         ALT = Alamine_Aminotransferase, AST = Aspartate_Aminotransferase,
+         TP = Total_Protiens, ALB = Albumin, AGR = Albumin_and_Globulin_Ratio) %>%
+  distinct()
+n_raw <- nrow(raw); n_dup <- n_raw - nrow(liver)
+```
+
+**Step 3: impute the 4 missing A/G ratios.** By definition, A/G ratio = albumin / globulin and globulin = total protein - albumin. We first check that this formula reproduces the recorded values (it does for almost every row; the few large gaps look like data-entry anomalies), then use it to fill the gaps (more defensible than a mean/median fill).
+
+```{r clean-2}
+agr_formula <- with(liver, ALB / (TP - ALB))
+agree <- abs(liver$AGR - agr_formula)
+cat("Median absolute difference, recorded A/G vs formula:", round(median(agree, na.rm = TRUE), 3), "\n")
+cat("Share of rows where they agree within 0.1:", percent(mean(agree <= 0.1, na.rm = TRUE), .1), "\n")
+n_na_agr <- sum(is.na(liver$AGR))
+liver$AGR[is.na(liver$AGR)] <- round(agr_formula[is.na(liver$AGR)], 2)
+```
+
+**Step 4: readable outcome and gender labels**, plus a 0/1 `Disease` indicator for models.
+
+```{r clean-3}
+liver <- liver %>%
+  mutate(Gender  = factor(Gender, levels = c("Female", "Male")),
+         Disease = as.integer(Dataset == 1),
+         Status  = factor(ifelse(Dataset == 1, "Liver Disease", "No Disease"),
+                          levels = c("Liver Disease", "No Disease"))) %>%
+  select(-Dataset)
+
+stopifnot(!anyNA(liver))
+cat("Analysis dataset:", nrow(liver), "patients,", ncol(liver) - 2, "clinical variables\n")
+summary(liver %>% select(Age, TB, DB, ALP, ALT, AST, TP, ALB, AGR))
+```
+
+**Outliers (decision).** TB, DB, ALP, ALT and AST are extremely right-skewed (e.g. ALT up to 2000, AST up to 4929). These are real clinical values (severe liver injury), so they are **kept**. We handle skew through log scales in plots and rank-based/log-based tests instead of deleting data.
+
+```{r skew-check}
+skew <- function(x) mean((x - mean(x))^3) / sd(x)^3
+round(sapply(liver %>% select(Age, TB, DB, ALP, ALT, AST, TP, ALB, AGR), skew), 2)
+```
+
+# 2. Part 1: Exploratory analysis
+
+## 1.1 Average total bilirubin, with vs without liver disease
+
+*Why this plot:* a box plot shows the whole distribution (not just the mean), the white diamond marks the mean, and a log axis keeps the long right tail readable.
+
+```{r p1-1}
+s_tb <- group_summary(liver, "TB"); s_tb
+p <- plot_group(liver, "TB", "Total bilirubin (mg/dL, log scale)", log_scale = TRUE) +
+  ggtitle("Total bilirubin by liver-disease status")
+show_fig(p, "p1_01_total_bilirubin", 6.5, 4.6)
+```
+
+**Commentary.** Patients with liver disease have a mean total bilirubin of `r f(s_tb$avg[1])` mg/dL versus `r f(s_tb$avg[2])` in patients without disease, about `r f(s_tb$avg[1]/s_tb$avg[2], 1)` times higher. The medians (`r f(s_tb$median[1])` vs `r f(s_tb$median[2])`) differ much less because a minority of patients have very large values that pull the mean up. The gap is clearest in the upper tail: of the `r sum(liver$TB > 2)` patients with TB above 2 mg/dL, `r pc(mean(liver$Disease[liver$TB > 2]))` have liver disease.
+
+## 1.2 Average age, with vs without liver disease
+
+```{r p1-2}
+s_age <- group_summary(liver, "Age"); s_age
+p <- plot_group(liver, "Age", "Age (years)") + ggtitle("Age by liver-disease status")
+show_fig(p, "p1_02_age", 6.5, 4.6)
+```
+
+**Commentary.** Patients with liver disease are older on average (`r f(s_age$avg[1], 1)` vs `r f(s_age$avg[2], 1)` years, a difference of about `r f(s_age$avg[1] - s_age$avg[2], 1)` years). Age distributions overlap heavily, so age alone is a weak separator.
+
+## 1.3 Average ALT (alanine aminotransferase), with vs without liver disease
+
+```{r p1-3}
+s_alt <- group_summary(liver, "ALT"); s_alt
+p <- plot_group(liver, "ALT", "ALT (U/L, log scale)", log_scale = TRUE) + ggtitle("ALT by liver-disease status")
+show_fig(p, "p1_03_alt", 6.5, 4.6)
+```
+
+**Commentary.** Mean ALT is `r f(s_alt$avg[1], 1)` U/L in the disease group against `r f(s_alt$avg[2], 1)` U/L without disease (about `r f(s_alt$avg[1]/s_alt$avg[2], 1)`x). Medians (`r f(s_alt$median[1], 0)` vs `r f(s_alt$median[2], 0)`) show the same direction but a smaller gap, since a few extreme values (up to 2000 U/L) inflate the disease-group mean.
+
+## 1.4 Average albumin, with vs without liver disease
+
+```{r p1-4}
+s_alb <- group_summary(liver, "ALB"); s_alb
+p <- plot_group(liver, "ALB", "Albumin (g/dL)") + ggtitle("Albumin by liver-disease status")
+show_fig(p, "p1_04_albumin", 6.5, 4.6)
+```
+
+**Commentary.** Albumin, a protein made by the liver, is lower in patients with liver disease (`r f(s_alb$avg[1])` vs `r f(s_alb$avg[2])` g/dL). Unlike the enzymes, albumin is roughly symmetric, so mean and median tell the same story.
+
+## 1.5 Rate of liver disease in the dataset
+
+*Why this plot:* a bar chart of counts with percentages shows class balance at a glance.
+
+```{r p1-5}
+rate_tab <- liver %>% count(Status) %>% mutate(pct = n / sum(n))
+rate_tab
+overall_ci <- prop.test(sum(liver$Disease), nrow(liver))$conf.int
+p <- ggplot(rate_tab, aes(Status, n, fill = Status)) +
+  geom_col(width = .6) +
+  geom_text(aes(label = paste0(n, "  (", percent(pct, .1), ")")), vjust = -.5, fontface = "bold") +
+  scale_fill_manual(values = status_cols) + scale_y_continuous(expand = expansion(mult = c(0, .12))) +
+  labs(x = NULL, y = "Number of patients", title = "Liver disease prevalence in the dataset") +
+  theme_liver() + theme(legend.position = "none")
+show_fig(p, "p1_05_rate", 6, 4.4)
+```
+
+**Commentary.** `r percent(rate_tab$pct[1], .1)` of the `r nrow(liver)` patients have liver disease (95% CI `r percent(overall_ci[1], .1)` to `r percent(overall_ci[2], .1)`). This is a hospital sample of patients referred for liver tests, so it is **not** a population prevalence; the classes are imbalanced (about 2.5 : 1), which matters for any classifier.
+
+## 1.6 Distribution of albumin among all patients
+
+*Why this plot:* a histogram with a density curve and mean/median lines shows shape, centre and spread.
+
+```{r p1-6}
+p <- ggplot(liver, aes(ALB)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = .2, fill = "#8FB8D4", colour = "white") +
+  geom_density(colour = "#1B4965", linewidth = 1) +
+  geom_vline(xintercept = mean(liver$ALB), colour = "#B23A48", linetype = "dashed", linewidth = .9) +
+  geom_vline(xintercept = median(liver$ALB), colour = "black", linetype = "dotted", linewidth = .9) +
+  labs(x = "Albumin (g/dL)", y = "Density", title = "Distribution of albumin (all patients)",
+       subtitle = "Dashed red = mean, dotted black = median") + theme_liver()
+show_fig(p, "p1_06_albumin_dist", 6.5, 4.4)
+c(mean = mean(liver$ALB), median = median(liver$ALB), sd = sd(liver$ALB), skew = skew(liver$ALB))
+```
+
+**Commentary.** Albumin is close to bell-shaped, centred near `r f(mean(liver$ALB))` g/dL (SD `r f(sd(liver$ALB))`), with mean and median almost equal and negligible skew (`r f(skew(liver$ALB))`). A visible share of patients sit below the typical normal limit of 3.5 g/dL. This near-normality is why albumin is convenient for the t-test and CI work later.
+
+## 1.7 Albumin-to-globulin (A/G) ratio, with vs without liver disease
+
+*Why this plot:* overlaid densities show the shape difference; the box plot shows medians and spread.
+
+```{r p1-7}
+s_agr <- group_summary(liver, "AGR"); s_agr
+p_a <- ggplot(liver, aes(AGR, fill = Status)) + geom_density(alpha = .5, colour = NA) +
+  scale_fill_manual(values = status_cols) + labs(x = "A/G ratio", y = "Density") + theme_liver()
+p_b <- plot_group(liver, "AGR", "A/G ratio")
+p <- (p_a | p_b) + plot_annotation(title = "Albumin/globulin ratio by liver-disease status")
+show_fig(p, "p1_07_agr", 9, 4.4)
+```
+
+**Commentary.** The disease group has a lower and slightly more spread-out A/G ratio (mean `r f(s_agr$avg[1])` vs `r f(s_agr$avg[2])`; median `r f(s_agr$median[1])` vs `r f(s_agr$median[2])`). A low ratio means albumin is low relative to globulins, which fits impaired liver synthesis. Both groups share a long right tail, so the separation is moderate.
+
+## 1.8 Gender and liver disease
+
+*Why this plot:* 100% stacked bars compare the *proportion* with disease in each gender despite very different group sizes.
+
+```{r p1-8}
+gender_tab <- table(liver$Gender, liver$Status); gender_tab
+round(prop.table(gender_tab, 1), 3)
+chi_gender <- chisq.test(gender_tab); chi_gender
+g_rate <- rate_ci(liver, "Gender")
+p <- liver %>% count(Gender, Status) %>% group_by(Gender) %>% mutate(pct = n / sum(n)) %>%
+  ggplot(aes(Gender, pct, fill = Status)) + geom_col(width = .6) +
+  geom_text(aes(label = paste0(percent(pct, .1), "\n(n=", n, ")")), position = position_stack(vjust = .5), colour = "white", size = 3.6) +
+  scale_fill_manual(values = status_cols) + scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Share of patients", title = "Liver disease by gender", fill = NULL) + theme_liver()
+show_fig(p, "p1_08_gender", 6, 4.6)
+```
+
+**Commentary.** The dataset has far more men (`r sum(liver$Gender == "Male")`) than women (`r sum(liver$Gender == "Female")`). The disease rate is `r percent(g_rate$rate[2], .1)` among men versus `r percent(g_rate$rate[1], .1)` among women, a difference in the direction of higher male prevalence; the chi-square test gives p `r pfmt(chi_gender$p.value)`, which is not significant at the 5% level (examined further in Part 2, Q3).
+
+## 1.9 Correlation between ALT and AST
+
+*Why this plot:* a scatter plot shows the form of the relationship; log-log axes spread out the crowded low values.
+
+```{r p1-9}
+ct_raw <- cor.test(liver$ALT, liver$AST)
+ct_log <- cor.test(log10(liver$ALT), log10(liver$AST))
+ct_spr <- cor.test(liver$ALT, liver$AST, method = "spearman", exact = FALSE)
+c(pearson_raw = unname(ct_raw$estimate), pearson_log = unname(ct_log$estimate), spearman = unname(ct_spr$estimate))
+p <- ggplot(liver, aes(ALT, AST, colour = Status)) + geom_point(alpha = .5, size = 1.6) +
+  geom_smooth(aes(group = 1), method = "lm", colour = "black", se = FALSE, linewidth = .8) +
+  scale_x_log10() + scale_y_log10() + scale_colour_manual(values = status_cols) +
+  labs(x = "ALT (U/L, log scale)", y = "AST (U/L, log scale)", colour = NULL,
+       title = "ALT vs AST", subtitle = paste0("Pearson r (raw) = ", f(ct_raw$estimate), ";  r (log-log) = ", f(ct_log$estimate), ";  Spearman rho = ", f(ct_spr$estimate))) +
+  theme_liver()
+show_fig(p, "p1_09_alt_ast", 6.8, 4.8)
+```
+
+**Commentary.** ALT and AST rise together: Pearson r = `r f(ct_raw$estimate)` on the raw scale, `r f(ct_log$estimate)` on the log scale and Spearman rho = `r f(ct_spr$estimate)` (all p `r pfmt(ct_raw$p.value)`). Both enzymes leak from damaged liver cells, so they are largely redundant. We therefore avoid putting both in the same model.
+
+## 1.10 Trend of albumin with age, by disease status
+
+*Why this plot:* scatter plus a separate linear fit per group reveals both the trend and whether it differs between groups.
+
+```{r p1-10}
+trend <- liver %>% group_by(Status) %>%
+  summarise(r = cor(Age, ALB), p = cor.test(Age, ALB)$p.value,
+            slope_per_decade = coef(lm(ALB ~ Age))[2] * 10, .groups = "drop"); trend
+p <- ggplot(liver, aes(Age, ALB, colour = Status, fill = Status)) +
+  geom_point(alpha = .35, size = 1.5) + geom_smooth(method = "lm", alpha = .15) +
+  scale_colour_manual(values = status_cols) + scale_fill_manual(values = status_cols) +
+  labs(x = "Age (years)", y = "Albumin (g/dL)", colour = NULL, fill = NULL, title = "Albumin declines with age in both groups") +
+  theme_liver()
+show_fig(p, "p1_10_albumin_age", 7, 4.6)
+```
+
+**Commentary.** Albumin declines with age in both groups (r = `r f(trend$r[1])` in disease, `r f(trend$r[2])` in no disease; about `r f(abs(trend$slope_per_decade[1]))` and `r f(abs(trend$slope_per_decade[2]))` g/dL lower per decade). The two fitted lines are roughly parallel, with the disease line lower throughout, so age and disease status each lower albumin, roughly additively (the bands are wide at the youngest and oldest ages where data are sparse).
+
+```{r corr-overview, fig.width=6.5, fig.height=6}
+# Extra overview used later in the report: correlation matrix of all numeric variables
+num_vars <- liver %>% select(Age, TB, DB, ALP, ALT, AST, TP, ALB, AGR)
+cm <- cor(num_vars, method = "spearman")
+png("figures/p1_corr_matrix.png", width = 1400, height = 1400, res = 200, bg = "white")
+corrplot(cm, method = "color", type = "lower", addCoef.col = "black", number.cex = .75,
+         tl.col = "black", tl.cex = .9, col = colorRampPalette(c("#3A7CA5", "white", "#B23A48"))(200), diag = FALSE)
+dev.off()
+corrplot(cm, method = "color", type = "lower", addCoef.col = "black", number.cex = .75,
+         tl.col = "black", tl.cex = .9, col = colorRampPalette(c("#3A7CA5", "white", "#B23A48"))(200), diag = FALSE)
+```
+
+Spearman correlations show four tightly linked pairs: total vs direct bilirubin (`r f(cm["TB","DB"])`), ALT vs AST (`r f(cm["ALT","AST"])`), albumin vs total protein (`r f(cm["ALB","TP"])`) and albumin vs A/G ratio (`r f(cm["ALB","AGR"])`). Because of this redundancy, multivariable models later use only one marker from each pair.
+
+# 3. Part 2: Answering questions
+
+## 2.1 Given questions
+
+### Q1. Are higher total bilirubin levels associated with a greater likelihood of liver disease?
+
+*Approach.* (a) Bin TB into clinically-motivated bands and compare disease rates with trend test; (b) fit a logistic regression on log10(TB) for a smooth dose-response curve and an odds ratio.
+
+```{r q21-1}
+liver <- liver %>% mutate(TB_band = cut(TB, c(0, 1.2, 3, 10, Inf), labels = c("<= 1.2 (normal)", "1.2 - 3", "3 - 10", "> 10"), include.lowest = TRUE))
+tb_rate <- rate_ci(liver, "TB_band"); tb_rate
+trend_tb <- prop.trend.test(tb_rate$cases, tb_rate$n); trend_tb
+m_tb <- glm(Disease ~ log10(TB), data = liver, family = binomial)
+or_tb <- exp(coef(m_tb)[2]); or_tb_ci <- exp(confint.default(m_tb)[2, ])
+auc_tb <- auc_rank(liver$TB, liver$Disease)
+c(OR_per_10fold = or_tb, lo = or_tb_ci[1], hi = or_tb_ci[2], AUC = auc_tb)
+
+p1 <- ggplot(tb_rate, aes(level, rate)) + geom_col(fill = "#B23A48", width = .65) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = .15) +
+  geom_text(aes(label = paste0(percent(rate, 1), "\nn=", n), y = hi + .02), vjust = 0, size = 3.4) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.12)) +
+  labs(x = "Total bilirubin band (mg/dL)", y = "Liver disease rate", title = "Disease rate by TB band") + theme_liver()
+grid <- data.frame(TB = 10^seq(log10(.4), log10(75), length.out = 200))
+pr <- predict(m_tb, grid, type = "link", se.fit = TRUE)
+grid <- grid %>% mutate(p = plogis(pr$fit), lo = plogis(pr$fit - 1.96 * pr$se.fit), hi = plogis(pr$fit + 1.96 * pr$se.fit))
+p2 <- ggplot(grid, aes(TB, p)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .2, fill = "#B23A48") +
+  geom_line(colour = "#B23A48", linewidth = 1.1) + scale_x_log10() + scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(x = "Total bilirubin (mg/dL, log scale)", y = "Predicted P(liver disease)", title = "Logistic dose-response") + theme_liver()
+show_fig(p1 | p2, "p2_q1_bilirubin_risk", 10, 4.6)
+```
+
+**Commentary.** Yes. The disease rate climbs steadily across bands from `r percent(tb_rate$rate[1], 1)` (normal TB) to `r percent(tb_rate$rate[4], 1)` (> 10 mg/dL); the linear trend test is significant (p `r pfmt(trend_tb$p.value)`). Each 10-fold rise in TB multiplies the odds of disease by about `r f(or_tb, 1)` (95% CI `r f(or_tb_ci[1], 1)` to `r f(or_tb_ci[2], 1)`). TB alone reaches an AUC of `r f(auc_tb)`. Even in the normal band most patients still have disease, so a *normal* TB does not rule disease out.
+
+### Q2. Are patients with high direct bilirubin also likely to have high alkaline phosphatase?
+
+*Approach.* Scatter plot on log axes with Spearman correlation, then a 2x2 comparison using the 75th percentile as the "high" cut-off for both markers.
+
+```{r q21-2}
+ct_dbalp <- cor.test(liver$DB, liver$ALP, method = "spearman", exact = FALSE)
+db_cut <- quantile(liver$DB, .75); alp_cut <- quantile(liver$ALP, .75)
+liver <- liver %>% mutate(high_DB = DB >= db_cut, high_ALP = ALP >= alp_cut)
+tab_dbalp <- table(`High DB` = liver$high_DB, `High ALP` = liver$high_ALP); tab_dbalp
+pr_alp <- prop.table(tab_dbalp, 1)[, "TRUE"]; pr_alp
+chi_dbalp <- chisq.test(tab_dbalp)
+c(spearman = unname(ct_dbalp$estimate), p_chi = chi_dbalp$p.value)
+
+p <- ggplot(liver, aes(DB, ALP, colour = high_DB)) + geom_point(alpha = .5, size = 1.6) +
+  geom_hline(yintercept = alp_cut, linetype = "dashed") + geom_vline(xintercept = db_cut, linetype = "dashed") +
+  scale_x_log10() + scale_y_log10() +
+  scale_colour_manual(values = c("FALSE" = "grey60", "TRUE" = "#B23A48"), labels = c("Other", "High DB (top 25%)")) +
+  labs(x = "Direct bilirubin (mg/dL, log scale)", y = "Alkaline phosphatase (U/L, log scale)", colour = NULL,
+       title = "Direct bilirubin vs alkaline phosphatase", subtitle = paste0("Spearman rho = ", f(ct_dbalp$estimate), "; dashed lines = 75th percentiles")) +
+  theme_liver()
+show_fig(p, "p2_q2_db_alp", 7, 4.8)
+```
+
+**Commentary.** Only partly. The association is positive but modest (rho = `r f(ct_dbalp$estimate)`). Among patients with high DB, `r percent(pr_alp[2], 1)` also have high ALP, versus `r percent(pr_alp[1], 1)` of the rest (about `r f(pr_alp[2]/pr_alp[1], 1)` times as likely; chi-square p `r pfmt(chi_dbalp$p.value)`). So high DB raises the chance of high ALP, but most high-DB patients do **not** have a high ALP, so one marker cannot stand in for the other.
+
+### Q3. Are male patients at greater risk of liver disease than female patients?
+
+*Approach.* Compare risks with a risk ratio and odds ratio (unadjusted), then adjust for age in a logistic model.
+
+```{r q21-3}
+g_rate <- rate_ci(liver, "Gender"); g_rate
+a <- g_rate$cases[g_rate$level == "Male"];   n_m <- g_rate$n[g_rate$level == "Male"]
+b <- g_rate$cases[g_rate$level == "Female"]; n_f <- g_rate$n[g_rate$level == "Female"]
+rr <- (a / n_m) / (b / n_f); se_log_rr <- sqrt(1 / a - 1 / n_m + 1 / b - 1 / n_f)
+rr_ci <- exp(log(rr) + c(-1.96, 1.96) * se_log_rr)
+chi_g <- chisq.test(table(liver$Gender, liver$Disease))
+m_g <- glm(Disease ~ Gender + Age, data = liver, family = binomial)
+or_g_adj <- exp(coef(m_g)["GenderMale"]); or_g_ci <- exp(confint.default(m_g)["GenderMale", ])
+c(RR = rr, lo = rr_ci[1], hi = rr_ci[2], chi_p = chi_g$p.value, adjOR = unname(or_g_adj), adj_lo = or_g_ci[1], adj_hi = or_g_ci[2])
+
+p <- ggplot(g_rate, aes(level, rate, fill = level)) + geom_col(width = .55) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = .12) +
+  geom_text(aes(label = paste0(percent(rate, .1), "  (n=", n, ")"), y = hi + .02), vjust = 0) +
+  scale_fill_manual(values = c(Female = "#8E6C8A", Male = "#1B4965")) + scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(x = NULL, y = "Liver disease rate", title = "Disease rate by gender (95% CI)") + theme_liver() + theme(legend.position = "none")
+show_fig(p, "p2_q3_gender_risk", 6, 4.4)
+```
+
+**Commentary.** Men have a higher observed risk (`r percent(g_rate$rate[2], .1)` vs `r percent(g_rate$rate[1], .1)`; risk ratio `r f(rr)`, 95% CI `r f(rr_ci[1])` to `r f(rr_ci[2])`). However, the difference is **not statistically significant at the 5% level**: the chi-square test gives p `r pfmt(chi_g$p.value)`, and after adjusting for age the male odds ratio is `r f(or_g_adj)` (95% CI `r f(or_g_ci[1])` to `r f(or_g_ci[2])`, which includes 1). The data are suggestive of higher male risk but not conclusive, partly because only `r n_f` women are in the sample. This is also a referral sample, so it cannot establish a population-level gender effect.
+
+### Q4. Are older patients more likely to have lower albumin and total protein levels?
+
+*Approach.* Scatter plots with linear fits for both markers, Pearson and Spearman correlations, and the slope per decade.
+
+```{r q21-4}
+age_cor <- lapply(c("ALB", "TP"), function(v) {
+  ct <- cor.test(liver$Age, liver[[v]]); sp <- cor.test(liver$Age, liver[[v]], method = "spearman", exact = FALSE)
+  data.frame(marker = v, pearson = unname(ct$estimate), p = ct$p.value, spearman = unname(sp$estimate),
+             slope_per_decade = unname(coef(lm(liver[[v]] ~ liver$Age))[2]) * 10)
+}) %>% bind_rows(); age_cor
+long <- liver %>% select(Age, ALB, TP) %>% pivot_longer(c(ALB, TP), names_to = "marker", values_to = "value") %>%
+  mutate(marker = recode(marker, ALB = "Albumin (g/dL)", TP = "Total protein (g/dL)"))
+p <- ggplot(long, aes(Age, value)) + geom_point(alpha = .35, colour = "#3A7CA5") +
+  geom_smooth(method = "lm", colour = "#B23A48", fill = "#B23A48", alpha = .15) +
+  facet_wrap(~marker, scales = "free_y") + labs(x = "Age (years)", y = NULL, title = "Albumin and total protein vs age") + theme_liver()
+show_fig(p, "p2_q4_age_protein", 9, 4.4)
+```
+
+**Commentary.** Yes, for both. Albumin falls by about `r f(abs(age_cor$slope_per_decade[1]), 2)` g/dL per decade and total protein by about `r f(abs(age_cor$slope_per_decade[2]), 2)` g/dL per decade, so the absolute decline is similar; the albumin relationship is somewhat tighter (r = `r f(age_cor$pearson[1])` vs `r f(age_cor$pearson[2])` for total protein; both p `r pfmt(max(age_cor$p))`). The correlations are weak to modest, so age explains only a small share of the variation (r-squared about `r pc(age_cor$pearson[1]^2)` for albumin and `r pc(age_cor$pearson[2]^2)` for total protein).
+
+### Q5. Can we identify common "risk profiles" for liver patients?
+
+*Approach.* Cluster all patients on six key standardised metrics (age, log TB, log ALP, log ALT, log AST, albumin) with k-means; choose k with silhouette width plus interpretability; then describe each cluster and its disease rate. DB, TP and A/G are omitted because they duplicate TB, albumin and albumin/globulin.
+
+```{r q21-5-select}
+cl_vars <- liver %>% transmute(Age, logTB = log10(TB), logALP = log10(ALP), logALT = log10(ALT), logAST = log10(AST), ALB)
+Z <- scale(cl_vars); dZ <- dist(Z)
+sil <- sapply(2:6, function(k) { set.seed(307); km <- kmeans(Z, k, nstart = 50); mean(silhouette(km$cluster, dZ)[, 3]) })
+data.frame(k = 2:6, silhouette = round(sil, 3))
+```
+
+```{r q21-5-fit}
+k_final <- 4   # silhouette is highest at k = 2, but two groups are too coarse to describe "profiles"; k = 4 gives clinically interpretable patterns
+set.seed(307); km <- kmeans(Z, k_final, nstart = 100)
+
+# Name each cluster from its own centre, so labels do not depend on the arbitrary cluster numbering
+cen <- as.data.frame(km$centers); nm <- character(k_final)
+chol <- which.max(cen$logALP);                nm[chol] <- "Cholestatic, low albumin"
+rest <- setdiff(seq_len(k_final), chol);      nm[rest[which.max(cen$logALT[rest])]] <- "Hepatocellular (high ALT/AST)"
+rest <- which(nm == "");                      nm[rest[which.max(cen$ALB[rest])]] <- "Younger, near-normal"
+nm[nm == ""] <- "Older, near-normal"
+prof_levels <- c("Hepatocellular (high ALT/AST)", "Cholestatic, low albumin", "Older, near-normal", "Younger, near-normal")
+liver$Profile <- factor(nm[km$cluster], levels = prof_levels)
+
+prof <- liver %>% group_by(Profile) %>%
+  summarise(n = n(), disease_rate = mean(Disease), Age = median(Age), TB = median(TB), ALP = median(ALP),
+            ALT = median(ALT), AST = median(AST), ALB = median(ALB), pct_male = mean(Gender == "Male"), .groups = "drop")
+as.data.frame(prof)
+pv <- function(name, col) prof[[col]][prof$Profile == name]   # look up one value of the profile table
+```
+
+```{r q21-5-plot, fig.width=10.5, fig.height=4.8}
+centres <- cbind(as.data.frame(Z), Profile = liver$Profile) %>% group_by(Profile) %>% summarise(across(everything(), mean)) %>%
+  pivot_longer(-Profile, names_to = "metric", values_to = "z") %>%
+  mutate(metric = factor(metric, levels = c("Age", "logTB", "logALP", "logALT", "logAST", "ALB"),
+                         labels = c("Age", "Total bilirubin", "ALP", "ALT", "AST", "Albumin")))
+p_heat <- ggplot(centres, aes(metric, Profile, fill = z)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%+.1f", z)), size = 3.6) +
+  scale_fill_gradient2(low = "#3A7CA5", mid = "white", high = "#B23A48", limits = c(-2, 2), oob = squish, name = "Std. mean") +
+  scale_y_discrete(limits = rev, labels = label_wrap(18)) + labs(x = NULL, y = NULL, title = "Profile centres (standardised)") +
+  theme_liver() + theme(panel.grid = element_blank())
+p_bar <- ggplot(prof, aes(Profile, disease_rate)) + geom_col(fill = "#B23A48", width = .6) +
+  geom_text(aes(label = paste0(percent(disease_rate, 1), "\nn=", n)), vjust = -.3, size = 3.6) +
+  scale_x_discrete(labels = label_wrap(14)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.12)) + labs(x = NULL, y = "Liver disease rate", title = "Disease rate per profile") + theme_liver()
+show_fig(p_heat | p_bar, "p2_q5_risk_profiles", 11, 4.8)
+```
+
+**Commentary.** Four profiles emerge (exact values in the table and heat map):
+
+- **Hepatocellular (high ALT/AST)**: `r pc(pv("Hepatocellular (high ALT/AST)", "disease_rate"))` have disease (n = `r pv("Hepatocellular (high ALT/AST)", "n")`, `r pc(pv("Hepatocellular (high ALT/AST)", "pct_male"))` male). Transaminases are far above average (median ALT `r f(pv("Hepatocellular (high ALT/AST)", "ALT"), 0)`, AST `r f(pv("Hepatocellular (high ALT/AST)", "AST"), 0)` U/L) with moderately raised bilirubin (median `r f(pv("Hepatocellular (high ALT/AST)", "TB"), 1)`) and typical albumin.
+- **Cholestatic, low albumin**: `r pc(pv("Cholestatic, low albumin", "disease_rate"))` have disease (n = `r pv("Cholestatic, low albumin", "n")`). This group has the highest bilirubin (median `r f(pv("Cholestatic, low albumin", "TB"), 1)`) and ALP (median `r f(pv("Cholestatic, low albumin", "ALP"), 0)` U/L), the lowest albumin (`r f(pv("Cholestatic, low albumin", "ALB"), 1)` g/dL) and an older age (median `r f(pv("Cholestatic, low albumin", "Age"), 0)`), a pattern suggesting bile-flow obstruction or advanced disease.
+- **Older, near-normal**: `r pc(pv("Older, near-normal", "disease_rate"))` have disease (n = `r pv("Older, near-normal", "n")`). Bilirubin and enzymes are in the normal range (median TB `r f(pv("Older, near-normal", "TB"), 1)`, ALT `r f(pv("Older, near-normal", "ALT"), 0)`), albumin is mildly low (`r f(pv("Older, near-normal", "ALB"), 1)`) and median age is `r f(pv("Older, near-normal", "Age"), 0)`.
+- **Younger, near-normal**: `r pc(pv("Younger, near-normal", "disease_rate"))` have disease (n = `r pv("Younger, near-normal", "n")`). These patients are youngest (median age `r f(pv("Younger, near-normal", "Age"), 0)`) with normal labs and the highest albumin (`r f(pv("Younger, near-normal", "ALB"), 1)` g/dL).
+
+Two profiles carry about 95% disease and are defined by clearly abnormal labs, while the two near-normal profiles carry much lower (but still high) rates. Even the lowest-risk profile has `r pc(min(prof$disease_rate))` disease because this is a referral sample. Silhouette widths are modest (`r f(sil[1], 2)` for k = 2 and about `r f(mean(sil[-1]), 2)` for k = 3 to 6), so profiles are overlapping tendencies rather than sharply separated classes.
+
+## 2.2 Five questions of our own
+
+### Own Q1. Is the AST/ALT ratio different in patients with liver disease?
+
+*Why.* The AST:ALT (De Ritis) ratio is a classic clinical index; we test whether it carries information beyond the individual enzymes.
+
+```{r own-1}
+liver <- liver %>% mutate(DeRitis = AST / ALT)
+s_dr <- group_summary(liver, "DeRitis"); s_dr
+w_dr <- wilcox.test(DeRitis ~ Status, data = liver, exact = FALSE); auc_dr <- auc_rank(liver$DeRitis, liver$Disease)
+p <- plot_group(liver, "DeRitis", "AST / ALT ratio (log scale)", log_scale = TRUE) + geom_hline(yintercept = 1, linetype = "dashed") +
+  ggtitle("De Ritis ratio (AST/ALT) by disease status", subtitle = "Dashed line: ratio = 1")
+show_fig(p, "p2_own1_deritis", 6.5, 4.6)
+```
+
+**Commentary.** The median ratio is `r f(s_dr$median[1])` in disease vs `r f(s_dr$median[2])` in no disease (Mann-Whitney p `r pfmt(w_dr$p.value)`, AUC `r f(auc_dr)`). In this dataset the ratio is `r if (w_dr$p.value < .05) "significantly different but" else "not clearly different and"` of limited discriminating value (AUC close to 0.5), unlike the individual enzymes, so it adds little as a stand-alone marker.
+
+### Own Q2. Does the disease rate change with age band and gender together?
+
+*Why.* A two-factor (multivariate) view checks that the age pattern is not just a gender-mix effect.
+
+```{r own-2}
+liver <- liver %>% mutate(AgeBand = cut(Age, c(0, 30, 45, 60, Inf), labels = c("< 30", "30-44", "45-59", "60+"), right = FALSE))
+ab <- liver %>% group_by(AgeBand, Gender) %>% summarise(n = n(), rate = mean(Disease), .groups = "drop"); ab
+ab_all <- rate_ci(liver, "AgeBand")
+m_age <- glm(Disease ~ Age + Gender, data = liver, family = binomial)
+or_age_decade <- exp(coef(m_age)["Age"] * 10)
+p <- ggplot(ab, aes(AgeBand, rate, fill = Gender)) + geom_col(position = position_dodge(.75), width = .7) +
+  geom_text(aes(label = paste0(pc(rate), "\nn=", n)), position = position_dodge(.75), vjust = -.2, size = 3.2) +
+  scale_fill_manual(values = c(Female = "#8E6C8A", Male = "#1B4965")) + scale_y_continuous(labels = percent, limits = c(0, 1.1)) +
+  labs(x = "Age band (years)", y = "Liver disease rate", title = "Disease rate by age band and gender", fill = NULL) + theme_liver()
+show_fig(p, "p2_own2_age_gender", 7.5, 4.6)
+```
+
+**Commentary.** Disease prevalence rises from `r pc(ab_all$rate[1])` in patients under 30 to `r pc(ab_all$rate[3])` at 45-59 years, then dips slightly to `r pc(ab_all$rate[4])` at 60+. Controlling for gender, each extra decade of age multiplies the odds of disease by about `r f(or_age_decade)`. Men have the higher rate in three of the four age bands (the exception is under 30), so the age pattern is not just a gender-mix effect. Several cells are small (see the n labels, e.g. only `r ab$n[ab$AgeBand == "60+" & ab$Gender == "Female"]` women aged 60+), so band-level differences should be read cautiously.
+
+### Own Q3. Which single lab marker best separates patients with and without liver disease?
+
+*Why.* Ranking markers by AUC (probability a random diseased patient has a higher value than a random healthy one) puts all variables on a common scale. We also check whether a combined model beats any single marker using 5-fold cross-validation.
+
+```{r own-3}
+markers <- c(Age = "Age", TB = "Total bilirubin", DB = "Direct bilirubin", ALP = "Alk. phosphatase",
+             ALT = "ALT", AST = "AST", TP = "Total protein", ALB = "Albumin", AGR = "A/G ratio")
+auc_tab <- bind_rows(lapply(names(markers), function(v) {
+  a <- auc_rank(liver[[v]], liver$Disease)
+  data.frame(marker = markers[[v]], auc_raw = a, auc = max(a, 1 - a), direction = ifelse(a >= .5, "higher in disease", "lower in disease"),
+             p = wilcox.test(liver[[v]] ~ liver$Status, exact = FALSE)$p.value)
+})) %>% arrange(desc(auc)); auc_tab
+
+# Combined model (one marker per correlated pair) with 5-fold cross-validated AUC
+set.seed(307); folds <- sample(rep(1:5, length.out = nrow(liver))); cv_pred <- numeric(nrow(liver))
+for (k in 1:5) {
+  fit <- glm(Disease ~ Age + Gender + log10(TB) + log10(ALP) + log10(ALT) + ALB, data = liver[folds != k, ], family = binomial)
+  cv_pred[folds == k] <- predict(fit, liver[folds == k, ], type = "response")
+}
+auc_cv <- auc_rank(cv_pred, liver$Disease)
+full_fit <- glm(Disease ~ Age + Gender + log10(TB) + log10(ALP) + log10(ALT) + ALB, data = liver, family = binomial)
+or_tab <- data.frame(OR = exp(coef(full_fit)), exp(confint.default(full_fit)), p = summary(full_fit)$coefficients[, 4])[-1, ]; round(or_tab, 3)
+
+p <- ggplot(auc_tab, aes(reorder(marker, auc), auc, fill = direction)) + geom_col(width = .7) +
+  geom_text(aes(label = f(auc)), hjust = -.15, size = 3.6) + geom_hline(yintercept = .5, linetype = "dashed") + coord_flip(ylim = c(.45, .8)) +
+  scale_fill_manual(values = c("higher in disease" = "#B23A48", "lower in disease" = "#3A7CA5")) +
+  labs(x = NULL, y = "AUC (0.5 = no discrimination)", fill = NULL, title = "Discriminating power of each marker") + theme_liver()
+show_fig(p, "p2_own3_auc", 7, 4.6)
+```
+
+**Commentary.** The best single markers are `r auc_tab$marker[1]` (AUC `r f(auc_tab$auc[1])`), `r auc_tab$marker[2]` (`r f(auc_tab$auc[2])`) and `r auc_tab$marker[3]` (`r f(auc_tab$auc[3])`); total protein is almost useless (AUC `r f(auc_tab$auc[auc_tab$marker == "Total protein"])`). A combined logistic model reaches a cross-validated AUC of `r f(auc_cv)`, a useful gain over any single marker but still modest, so no lab value alone is a reliable diagnosis here.
+
+### Own Q4. Does the bilirubin-disease relationship differ between men and women?
+
+*Why.* This is an interaction question: does the same TB level carry the same risk in both genders?
+
+```{r own-4}
+m0 <- glm(Disease ~ log10(TB) + Gender, data = liver, family = binomial)
+m1 <- glm(Disease ~ log10(TB) * Gender, data = liver, family = binomial)
+lrt <- anova(m0, m1, test = "Chisq"); lrt
+p_int <- lrt[2, "Pr(>Chi)"]
+grid <- expand.grid(TB = 10^seq(log10(.4), log10(60), length.out = 150), Gender = c("Female", "Male"))
+pr <- predict(m1, grid, type = "link", se.fit = TRUE)
+grid <- grid %>% mutate(p = plogis(pr$fit), lo = plogis(pr$fit - 1.96 * pr$se.fit), hi = plogis(pr$fit + 1.96 * pr$se.fit))
+p <- ggplot(grid, aes(TB, p, colour = Gender, fill = Gender)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .15, colour = NA) + geom_line(linewidth = 1.1) +
+  scale_x_log10() + scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  scale_colour_manual(values = c(Female = "#8E6C8A", Male = "#1B4965")) + scale_fill_manual(values = c(Female = "#8E6C8A", Male = "#1B4965")) +
+  labs(x = "Total bilirubin (mg/dL, log scale)", y = "Predicted P(liver disease)", colour = NULL, fill = NULL, title = "Bilirubin-risk curve by gender") + theme_liver()
+show_fig(p, "p2_own4_tb_gender", 7, 4.6)
+```
+
+**Commentary.** The two curves are close and their confidence bands overlap, and the likelihood-ratio test for the TB x gender interaction gives p `r pfmt(p_int)`. We therefore `r if (p_int < .05) "find evidence that" else "find no evidence that"` the effect of bilirubin differs by gender: higher bilirubin means higher risk in both men and women.
+
+### Own Q5. Does the risk rise as abnormal markers accumulate?
+
+*Why.* Clinicians rarely rely on one abnormal value. We count how many of five markers are outside typical adult laboratory reference limits (TB > 1.2 mg/dL, ALP > 147 U/L, ALT > 56 U/L, AST > 40 U/L, albumin < 3.5 g/dL; common reference limits, which vary between labs) and compare disease rates.
+
+```{r own-5}
+liver <- liver %>% mutate(n_flags = (TB > 1.2) + (ALP > 147) + (ALT > 56) + (AST > 40) + (ALB < 3.5))
+fl <- rate_ci(liver, "n_flags"); fl
+trend_fl <- prop.trend.test(fl$cases, fl$n)
+p <- ggplot(fl, aes(factor(level), rate)) + geom_col(fill = "#B23A48", width = .65) + geom_errorbar(aes(ymin = lo, ymax = hi), width = .15) +
+  geom_text(aes(label = paste0(pc(rate), "\nn=", n), y = hi + .02), vjust = 0, size = 3.4) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.15)) +
+  labs(x = "Number of abnormal markers (out of 5)", y = "Liver disease rate", title = "Disease risk rises with each additional abnormal marker") + theme_liver()
+show_fig(p, "p2_own5_flags", 7, 4.6)
+```
+
+**Commentary.** Disease rates rise from `r pc(fl$rate[1])` in patients with no abnormal marker (only `r fl$n[1]` patients, so this estimate is imprecise) and `r pc(fl$rate[2])` with one, to `r pc(fl$rate[nrow(fl)])` when all five are abnormal (trend p `r pfmt(trend_fl$p.value)`). The risk is cumulative: a simple count of abnormal tests is an intuitive, easy-to-explain risk score, although it was evaluated on the same sample it describes, so its real-world accuracy would be lower.
+
+# 4. Part 3: Hypothesis testing
+
+## 3.1 Claim: "Total bilirubin differs between patients with and without liver disease"
+
+**Test choice.** Two independent groups and a numeric outcome call for a two-sample location test. TB is extremely right-skewed, so the raw-scale t-test assumptions are poor. We therefore use a **Welch two-sample t-test on log10(TB)** (log makes the data roughly symmetric; Welch does not assume equal variances), and confirm with the **Mann-Whitney U test** (no distribution assumption) and a Welch test on the raw scale.
+
+**Hypotheses** (on the log scale, i.e. geometric means; $\mu_D$ = disease, $\mu_N$ = no disease):
+
+$$H_0:\ \mu_D = \mu_N \qquad\text{vs}\qquad H_1:\ \mu_D \neq \mu_N \qquad (\alpha = 0.05,\ \text{two-sided})$$
+
+```{r h31-checks}
+tb_d <- liver$TB[liver$Status == "Liver Disease"]; tb_n <- liver$TB[liver$Status == "No Disease"]
+c(skew_raw_D = skew(tb_d), skew_raw_N = skew(tb_n), skew_log_D = skew(log10(tb_d)), skew_log_N = skew(log10(tb_n)))
+var.test(log10(tb_d), log10(tb_n))$p.value   # equality of variances on log scale
+```
+
+```{r h31-test}
+t31 <- t.test(log10(tb_d), log10(tb_n), var.equal = FALSE)
+w31 <- wilcox.test(tb_d, tb_n, exact = FALSE)
+t31_raw <- t.test(tb_d, tb_n, var.equal = FALSE)
+d31 <- cohens_d(log10(tb_d), log10(tb_n)); gmr <- 10^unname(diff(rev(t31$estimate)))
+ci_gmr <- 10^t31$conf.int
+data.frame(test = c("Welch t-test, log10(TB)", "Mann-Whitney U", "Welch t-test, raw TB"),
+           statistic = c(t31$statistic, w31$statistic, t31_raw$statistic),
+           p_value = c(t31$p.value, w31$p.value, t31_raw$p.value))
+c(geometric_mean_ratio = gmr, ci_low = ci_gmr[1], ci_high = ci_gmr[2], cohens_d = d31)
+```
+
+```{r h31-plot, fig.width=10, fig.height=4.6}
+p_a <- ggplot(liver, aes(log10(TB), fill = Status)) + geom_histogram(alpha = .6, position = "identity", bins = 30, colour = "white") +
+  scale_fill_manual(values = status_cols) + labs(x = "log10(Total bilirubin)", y = "Patients", title = "After log transform", fill = NULL) + theme_liver()
+p_b <- plot_group(liver, "TB", "Total bilirubin (mg/dL, log scale)", log_scale = TRUE) + ggtitle("Group comparison")
+show_fig(p_a | p_b, "p3_1_tb_test", 10, 4.6)
+```
+
+**Result.** t = `r f(t31$statistic, 2)` (Welch df = `r f(t31$parameter, 0)`), p `r pfmt(t31$p.value)`. Geometric-mean TB is `r f(gmr, 2)` times higher in the disease group (95% CI `r f(ci_gmr[1], 2)` to `r f(ci_gmr[2], 2)`; Cohen's d = `r f(d31, 2)`). The Mann-Whitney test (p `r pfmt(w31$p.value)`) and the raw-scale Welch test (p `r pfmt(t31_raw$p.value)`) agree.
+
+**Conclusion.** Since p < 0.05 we **reject $H_0$**: at the 5% level there is strong evidence that total bilirubin differs between patients with and without liver disease; it is higher in patients with liver disease. The claim is valid.
+
+## 3.2 Our own claim: "Patients with liver disease have lower mean albumin than patients without"
+
+**Test choice.** Albumin is approximately normal (Part 1.6), so a **one-sided Welch two-sample t-test** is appropriate; we check normality by group (Shapiro-Wilk and Q-Q plots) and confirm with Mann-Whitney.
+
+$$H_0:\ \mu_D \ge \mu_N \qquad\text{vs}\qquad H_1:\ \mu_D < \mu_N \qquad (\alpha = 0.05,\ \text{one-sided})$$
+
+```{r h32}
+alb_d <- liver$ALB[liver$Status == "Liver Disease"]; alb_n <- liver$ALB[liver$Status == "No Disease"]
+sh_d <- shapiro.test(alb_d)$p.value; sh_n <- shapiro.test(alb_n)$p.value
+vt <- var.test(alb_d, alb_n)$p.value
+t32 <- t.test(alb_d, alb_n, alternative = "less", var.equal = FALSE)
+t32_2s <- t.test(alb_d, alb_n)                      # two-sided CI for the difference
+w32 <- wilcox.test(alb_d, alb_n, alternative = "less", exact = FALSE)
+d32 <- cohens_d(alb_d, alb_n)
+c(shapiro_D = sh_d, shapiro_N = sh_n, var_test_p = vt)
+c(t = unname(t32$statistic), df = unname(t32$parameter), p_one_sided = t32$p.value, mean_diff = unname(diff(rev(t32$estimate))),
+  ci_low = t32_2s$conf.int[1], ci_high = t32_2s$conf.int[2], cohens_d = d32, wilcoxon_p = w32$p.value)
+```
+
+```{r h32-plot, fig.width=10, fig.height=4.6}
+p_a <- ggplot(liver, aes(sample = ALB, colour = Status)) + stat_qq(alpha = .6) + stat_qq_line() + facet_wrap(~Status) +
+  scale_colour_manual(values = status_cols) + labs(x = "Theoretical quantiles", y = "Albumin (g/dL)", title = "Normality check (Q-Q plots)") +
+  theme_liver() + theme(legend.position = "none")
+p_b <- plot_group(liver, "ALB", "Albumin (g/dL)") + ggtitle("Group comparison")
+show_fig(p_a | p_b, "p3_2_albumin_test", 10, 4.6)
+```
+
+**Result.** Mean albumin is `r f(mean(alb_d))` (disease) vs `r f(mean(alb_n))` g/dL (no disease), a difference of `r f(mean(alb_d) - mean(alb_n))` g/dL (two-sided 95% CI `r f(t32_2s$conf.int[1])` to `r f(t32_2s$conf.int[2])`). Welch t = `r f(t32$statistic, 2)`, df = `r f(t32$parameter, 0)`, one-sided p `r pfmt(t32$p.value)`; Cohen's d = `r f(d32, 2)` (small to moderate). Shapiro-Wilk gives p `r pfmt(sh_d)` (disease) and p `r pfmt(sh_n)` (no disease), only a marginal departure from normality, and with hundreds of observations the t-test is robust to it; the variances are very similar (F-test p `r pfmt(vt)`). The Mann-Whitney test agrees (p `r pfmt(w32$p.value)`).
+
+**Conclusion.** Since p < 0.05 we **reject $H_0$**: patients with liver disease have significantly lower mean albumin. The effect is real but modest in size, so albumin is supportive evidence rather than a stand-alone diagnostic.
+
+# 5. Part 4: Simulation of confidence intervals
+
+**Design.** We treat the `r nrow(liver)` albumin values as the *population*, so the true mean is known exactly: $\mu$ = `r f(mean(liver$ALB), 3)` g/dL. For each simulated sample we draw a simple random sample (without replacement) and build the 95% t-interval $\bar{x} \pm t_{0.975,\,n-1}\, s/\sqrt{n}$. We record whether each interval contains $\mu$. Albumin was chosen because it is approximately normal, the ideal setting for t-intervals.
+
+```{r sim-functions}
+# ci_samples(): draws `reps` samples of size n from x and returns each sample's mean and 95% t-CI.
+#   Inputs: numeric population x, sample size n, number of samples reps.
+#   Output: data frame (sample, n, mean, lo, hi, width, covers) where covers = interval contains the population mean.
+ci_samples <- function(x, n, reps) {
+  mu <- mean(x); tcrit <- qt(.975, n - 1)
+  do.call(rbind, lapply(seq_len(reps), function(i) {
+    s <- sample(x, n); m <- mean(s); se <- sd(s) / sqrt(n)
+    data.frame(sample = i, n = n, mean = m, lo = m - tcrit * se, hi = m + tcrit * se)
+  })) %>% mutate(width = hi - lo, covers = lo <= mu & mu <= hi)
+}
+
+# plot_ci(): interval plot, one horizontal line per sample; red = misses the true mean.
+plot_ci <- function(res, mu, title, xlim) {
+  res$covers <- factor(res$covers, levels = c(TRUE, FALSE))   # same legend levels in every panel
+  ggplot(res, aes(y = sample)) +
+    geom_segment(aes(x = lo, xend = hi, yend = sample, colour = covers), linewidth = .9) +
+    geom_point(aes(x = mean, colour = covers), size = 1.6) +
+    geom_vline(xintercept = mu, linetype = "dashed") +
+    scale_colour_manual(values = c("TRUE" = "#3A7CA5", "FALSE" = "#B23A48"),
+                        labels = c("TRUE" = "Contains true mean", "FALSE" = "Misses true mean"), drop = FALSE) +
+    coord_cartesian(xlim = xlim) + labs(x = "Albumin (g/dL)", y = "Sample #", colour = NULL, title = title) + theme_liver()
+}
+mu_alb <- mean(liver$ALB)
+```
+
+## 4.1 Twenty-five samples of size 15
+
+```{r sim-41}
+set.seed(307); r41 <- ci_samples(liver$ALB, 15, 25)
+cov41 <- mean(r41$covers); w41 <- mean(r41$width)
+c(coverage = cov41, n_cover = sum(r41$covers), mean_width = w41)
+```
+
+## 4.2 Twenty-five samples of size 100
+
+```{r sim-42}
+set.seed(307); r42 <- ci_samples(liver$ALB, 100, 25)
+cov42 <- mean(r42$covers); w42 <- mean(r42$width)
+c(coverage = cov42, n_cover = sum(r42$covers), mean_width = w42)
+```
+
+## 4.3 Twenty samples of size 10
+
+```{r sim-43}
+set.seed(307); r43 <- ci_samples(liver$ALB, 10, 20)
+cov43 <- mean(r43$covers); w43 <- mean(r43$width)
+c(coverage = cov43, n_cover = sum(r43$covers), mean_width = w43)
+```
+
+```{r sim-plot, fig.width=8, fig.height=11}
+xl <- range(c(r41$lo, r41$hi, r42$lo, r42$hi, r43$lo, r43$hi)) + c(-.02, .02)
+pA <- plot_ci(r41, mu_alb, paste0("4.1  n = 15, 25 samples: ", sum(r41$covers), "/25 intervals contain the mean"), xl)
+pB <- plot_ci(r42, mu_alb, paste0("4.2  n = 100, 25 samples: ", sum(r42$covers), "/25 intervals contain the mean"), xl)
+pC <- plot_ci(r43, mu_alb, paste0("4.3  n = 10, 20 samples: ", sum(r43$covers), "/20 intervals contain the mean"), xl)
+show_fig((pA / pB / pC) + plot_layout(guides = "collect") & theme(legend.position = "bottom"), "p4_ci_simulation", 8, 11)
+```
+
+```{r sim-summary}
+sim_summary <- data.frame(Task = c("4.1", "4.2", "4.3"), n = c(15, 100, 10), samples = c(25, 25, 20),
+                          covered = c(sum(r41$covers), sum(r42$covers), sum(r43$covers)),
+                          coverage = c(cov41, cov42, cov43), mean_width = c(w41, w42, w43)); sim_summary
+```
+
+### Is 25 (or 20) samples enough to judge coverage? A larger check
+
+With so few intervals the observed coverage is noisy (one miss changes it by 4-5 points). To see the *long-run* behaviour we repeat each design 5,000 times.
+
+```{r sim-big}
+# ci_fast(): same idea as ci_samples() but only returns long-run coverage and average width (faster).
+ci_fast <- function(x, n, reps) {
+  mu <- mean(x); tcrit <- qt(.975, n - 1)
+  out <- vapply(seq_len(reps), function(i) { s <- sample(x, n); se <- sd(s) / sqrt(n); c(abs(mean(s) - mu) <= tcrit * se, 2 * tcrit * se) }, numeric(2))
+  c(coverage = mean(out[1, ]), mean_width = mean(out[2, ]))
+}
+set.seed(307)
+big <- bind_rows(lapply(c(10, 15, 100), function(n) data.frame(n = n, t(ci_fast(liver$ALB, n, 5000)))))
+big$fpc <- sqrt(1 - big$n / nrow(liver)); big
+```
+
+**Observations and interpretation.**
+
+- **Width:** intervals shrink as n grows: mean width is `r f(w43, 2)` g/dL (n = 10), `r f(w41, 2)` (n = 15) and `r f(w42, 2)` (n = 100), so n = 100 intervals are roughly `r f(w41 / w42, 1)` times narrower than n = 15, in line with width proportional to $1/\sqrt{n}$ (plus a smaller t critical value).
+- **Coverage:** observed coverage was `r pc(cov41)` (`r sum(r41$covers)`/25, n = 15), `r pc(cov42)` (`r sum(r42$covers)`/25, n = 100) and `r pc(cov43)` (`r sum(r43$covers)`/20, n = 10). With only 20-25 intervals each, the observed percentage is very noisy (one extra miss changes it by 4-5 points), so values between 90% and 100% are all consistent with the nominal 95%. A larger sample size does **not** make *more* intervals contain the mean: coverage is set by the confidence level, and what improves with n is *precision* (narrower intervals).
+- **Long-run check:** with 5,000 repetitions coverage is `r percent(big$coverage[1], .1)` (n = 10), `r percent(big$coverage[2], .1)` (n = 15) and `r percent(big$coverage[3], .1)` (n = 100), i.e. about 95% for every n. The values for n = 15 and especially n = 100 are slightly above 95% because we sample without replacement from a finite population of only `r nrow(liver)` patients (correction factor about `r f(big$fpc[3], 2)` for n = 100), which makes the standard error slightly conservative.
+- **Accuracy vs sample size:** small samples (n = 10) give wide, imprecise intervals but, because albumin is close to normal and the t-distribution accounts for the extra uncertainty, they still achieve close to nominal coverage; larger samples keep the same reliability with much better precision.
+
+# 6. Conclusions
+
+- `r pc(mean(liver$Disease))` of the `r nrow(liver)` (de-duplicated) patients have liver disease; the sample is male-dominated (`r pc(mean(liver$Gender == "Male"))`).
+- Bilirubin, ALP and the transaminases are higher, and albumin and the A/G ratio lower, in liver disease; TB, ALP, DB, ALT and AST discriminate best, total protein barely at all.
+- Bilirubin shows a clear dose-response with risk; men have a slightly higher observed risk (not statistically significant); albumin and total protein decline with age; four marker-based risk profiles separate risk from `r pc(max(prof$disease_rate))` to `r pc(min(prof$disease_rate))`.
+- Both hypothesis tests reject their null at 5% (bilirubin differs; albumin is lower in disease).
+- The CI simulation confirms that 95% t-intervals cover the true mean about 95% of the time regardless of n, while larger n makes them narrower.
+
+**Limitations.** Hospital-referred sample (not a population prevalence); class imbalance; no information on cause or stage of disease; association, not causation; `r n_dup` exact duplicates removed and `r n_na_agr` missing A/G ratios imputed from the A/G definition; reference limits used in Own Q5 are typical values.
+
+```{r session}
+sessionInfo()
+```
