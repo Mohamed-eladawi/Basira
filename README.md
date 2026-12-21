@@ -2,7 +2,7 @@
 
 **Turn any CSV or Excel file into a dashboard, right in your browser.**
 
-**Live site: https://mohamed-eladawi.github.io/basira/**
+**Live site: [https://mohamed-eladawi.github.io/basira/](https://mohamed-eladawi.github.io/Basira/)**
 
 *Basira* is Arabic for insight. Upload a spreadsheet and get charts, statistical tests, predictions and the main findings written in plain language, in seconds. It is free, needs no sign-up, and works in English and Arabic. Your file is analysed inside your browser and is never uploaded.
 
