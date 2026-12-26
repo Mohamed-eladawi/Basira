@@ -2,7 +2,7 @@
 
 **Turn any CSV or Excel file into a dashboard, right in your browser.**
 
-**Live site: [https://mohamed-eladawi.github.io/basira/](https://mohamed-eladawi.github.io/Basira/)**
+**Live site: [https://mohamed-eladawi.github.io/Basira/](https://mohamed-eladawi.github.io/Basira/)**
 
 *Basira* is Arabic for insight. Upload a spreadsheet and get charts, statistical tests, predictions and the main findings written in plain language, in seconds. It is free, needs no sign-up, and works in English and Arabic. Your file is analysed inside your browser and is never uploaded.
 
@@ -47,30 +47,23 @@ Files never leave the browser. Only when someone asks the AI a question, the que
 | --- | --- |
 | `index.html` | The whole website in one file |
 | `config.js` | Address of the AI Worker; leave it empty to switch the AI off |
-| `worker.js` | Code of the Cloudflare Worker that keeps the Gemini API key secret |
 | `sitemap.xml` | For search engines |
 | `preview.png`, `screenshot.png` | Link preview and README image |
 | `DSAI307_*`, `(SI) Reading the Liver…pptx`, `indian_liver_patient.csv` | The original R project behind the liver example |
 
-## Switching the AI on
+## AI assistant
 
-1. Create a Gemini API key in Google AI Studio.
-2. Create a Cloudflare Worker, paste `worker.js`, and add the variables `GEMINI_API_KEY` (secret) and `ALLOWED_ORIGIN` (`https://mohamed-eladawi.github.io`).
-3. Put the Worker address in `config.js`.
-
-Never put the API key in this repository.
+AI questions go through a private Cloudflare Worker that keeps the Google Gemini API key out of this repository. The Worker address is set in `config.js`; leave it empty to switch the AI off. Everything else in Basira works without it.
 
 ## The liver example
 
 The home page includes a full analysis of the [Indian Liver Patient Dataset](https://archive.ics.uci.edu/dataset/225/ilpd+indian+liver+patient+dataset) (583 patients), originally done in R for the DSAI 307 course at Zewail City of Science and Technology. To reproduce it, open `DSAI307_Liver_Analysis.Rmd` in RStudio with the CSV in the same folder and click **Knit** (packages: ggplot2, dplyr, tidyr, scales, patchwork, corrplot, cluster, rmarkdown).
 
-## Team
+## Author
 
-| Name | Role |
-| --- | --- |
-| Mohamed Mostafa El-Adawy | Founder and CEO: project idea, vision and development |
-| Sherif Awny | AI and data science lead |
-| Yasser Zaher | Software engineering lead |
+Created and developed by **Mohamed Eladawi**, Computer Science student at Zewail City, majoring in Data Analysis and Artificial Intelligence. [LinkedIn](https://www.linkedin.com/in/mohamed-eladawi-8963aa265/)
+
+The liver disease example is based on a DSAI 307 university team project by Sherif Awny, Mohamed Eladawi and Yasser Zaher.
 
 ## Notes
 

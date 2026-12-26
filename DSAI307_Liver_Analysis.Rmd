@@ -1,9 +1,9 @@
 ---
 title: "DSAI 307 Final Project: Analyzing the Indian Liver Patient Dataset"
 author:
-  - "Sherif Awny (202101356)"
-  - "Mohamed Mostafa Eladawi (202201169)"
-  - "Yasser Mohamed (202201077)"
+  - "Sherif Awny"
+  - "Mohamed Mostafa Eladawi"
+  - "Yasser Mohamed"
 date: "`r format(Sys.Date(), '%d %B %Y')`"
 output:
   html_document:
